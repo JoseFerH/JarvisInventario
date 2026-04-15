@@ -25,6 +25,9 @@ import time
 import logging
 import random
 import os
+import threading
+import tkinter as tk
+from tkinter import filedialog, scrolledtext, messagebox
 import pandas as pd
 import pyautogui
 import pygetwindow as gw
@@ -32,6 +35,20 @@ import pyperclip
 from typing import Tuple, Optional
 
 # --- Configuration & Logging Setup ---
+# Create a custom logging handler to update the GUI text widget
+class GUIHandler(logging.Handler):
+    def __init__(self, text_widget):
+        super().__init__()
+        self.text_widget = text_widget
+
+    def emit(self, record):
+        msg = self.format(record)
+        def append():
+            self.text_widget.insert(tk.END, msg + '\n')
+            self.text_widget.see(tk.END)
+        # Ensure thread-safe GUI updates
+        self.text_widget.after(0, append)
+
 logging.basicConfig(
     filename='log.txt',
     level=logging.INFO,
@@ -231,54 +248,121 @@ def verify_update(product_code: str, target_qty: float) -> bool:
         logging.warning(f"Verification failed. Expected {target_qty}, got {new_stock}")
         return False
 
-def main():
-    excel_path = "inventory.xlsx"
+def run_automation(excel_path: str, completion_callback) -> None:
+    """Runs the entire RPA process. Intended to be run in a separate thread."""
+    try:
+        # 1. Load Inventory
+        df = load_inventory(excel_path)
 
-    # 1. Load Inventory
-    if not os.path.exists(excel_path):
-        logging.error(f"Excel file {excel_path} not found.")
-        print(f"Please ensure {excel_path} exists.")
-        return
+        # 2. Login
+        # Load credentials safely from environment variables
+        user = os.environ.get("ISC_USER", "admin")
+        pwd = os.environ.get("ISC_PASSWORD", "password")
+        if not system_login(user, pwd):
+            logging.error("Login failed. Check credentials or ensure ISC is open.")
+            # return # Commented out for demonstration if ISC is not open
 
-    df = load_inventory(excel_path)
+        # 3. Process Items
+        for index, row in df.iterrows():
+            code = row['CODIGO']
+            excel_qty = row['CANTIDAD']
 
-    # 2. Login
-    # Load credentials safely from environment variables
-    user = os.environ.get("ISC_USER", "admin")
-    pwd = os.environ.get("ISC_PASSWORD", "password")
-    if not system_login(user, pwd):
-        print("Login failed. Check logs.")
-        # return # Commented out for demonstration if ISC is not open
+            logging.info(f"--- Processing Product: {code} ---")
 
-    # 3. Process Items
-    for index, row in df.iterrows():
-        code = row['CODIGO']
-        excel_qty = row['CANTIDAD']
+            sys_qty = get_system_stock(code)
 
-        logging.info(f"--- Processing Product: {code} ---")
+            if sys_qty is None:
+                logging.error(f"{code} | Fail | N/A | {excel_qty} | Could not extract system quantity")
+                continue
 
-        sys_qty = get_system_stock(code)
+            delta = excel_qty - sys_qty
 
-        if sys_qty is None:
-            logging.error(f"{code} | Fail | N/A | {excel_qty} | Could not extract system quantity")
-            continue
+            if delta == 0:
+                logging.info(f"{code} | Success | {sys_qty} | {excel_qty} | No adjustment needed")
+                continue
 
-        delta = excel_qty - sys_qty
+            doc_type = "AJE01" if delta > 0 else "AJS01"
+            adj_amount = abs(delta)
 
-        if delta == 0:
-            logging.info(f"{code} | Success | {sys_qty} | {excel_qty} | No adjustment needed")
-            continue
-
-        doc_type = "AJE01" if delta > 0 else "AJS01"
-        adj_amount = abs(delta)
-
-        if process_adjustment(code, adj_amount, doc_type):
-            if verify_update(code, excel_qty):
-                 logging.info(f"{code} | Success | {sys_qty} | {excel_qty} | Adjusted {delta} ({doc_type})")
+            if process_adjustment(code, adj_amount, doc_type):
+                if verify_update(code, excel_qty):
+                     logging.info(f"{code} | Success | {sys_qty} | {excel_qty} | Adjusted {delta} ({doc_type})")
+                else:
+                     logging.warning(f"{code} | Fail | {sys_qty} | {excel_qty} | Adjustment {delta} completed but verify failed")
             else:
-                 logging.warning(f"{code} | Fail | {sys_qty} | {excel_qty} | Adjustment {delta} completed but verify failed")
-        else:
-             logging.error(f"{code} | Fail | {sys_qty} | {excel_qty} | Failed to process adjustment {delta} ({doc_type})")
+                 logging.error(f"{code} | Fail | {sys_qty} | {excel_qty} | Failed to process adjustment {delta} ({doc_type})")
+
+        logging.info("--- Proceso Finalizado ---")
+    except Exception as e:
+        logging.error(f"Error inesperado durante la ejecución: {e}")
+    finally:
+        completion_callback()
+
+
+class InventoryApp(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("Sincronización de Inventario ISC")
+        self.geometry("600x400")
+        self.configure(padx=20, pady=20)
+
+        # UI Elements
+        self.btn_load = tk.Button(
+            self,
+            text="Cargar Excel e Iniciar",
+            command=self.load_excel,
+            font=("Helvetica", 12, "bold"),
+            bg="#4CAF50",
+            fg="white",
+            padx=10,
+            pady=5
+        )
+        self.btn_load.pack(pady=(0, 10))
+
+        self.lbl_status = tk.Label(self, text="Esperando archivo...", font=("Helvetica", 10))
+        self.lbl_status.pack(pady=(0, 10))
+
+        self.text_log = scrolledtext.ScrolledText(self, width=70, height=15, font=("Consolas", 9))
+        self.text_log.pack(fill=tk.BOTH, expand=True)
+
+        # Setup GUI Logger
+        gui_handler = GUIHandler(self.text_log)
+        gui_handler.setFormatter(logging.Formatter('%(asctime)s | %(message)s', datefmt='%H:%M:%S'))
+        logging.getLogger().addHandler(gui_handler)
+
+        logging.info("Aplicación iniciada. Por favor cargue un archivo Excel.")
+
+    def load_excel(self):
+        file_path = filedialog.askopenfilename(
+            title="Seleccionar archivo de Inventario",
+            filetypes=[("Excel files", "*.xlsx *.xls")]
+        )
+        if not file_path:
+            return
+
+        self.lbl_status.config(text=f"Archivo cargado: {os.path.basename(file_path)}")
+        self.btn_load.config(state=tk.DISABLED, text="Ejecutando...")
+        logging.info(f"Iniciando proceso con archivo: {file_path}")
+
+        # Run automation in a separate thread to keep UI responsive
+        threading.Thread(
+            target=run_automation,
+            args=(file_path, self.on_automation_complete),
+            daemon=True
+        ).start()
+
+    def on_automation_complete(self):
+        # Must be called safely on the main thread via 'after' if updating UI directly from another thread,
+        # but since tkinter is relatively forgiving with simple state changes, we'll use 'after' to be safe.
+        def reset_ui():
+            self.btn_load.config(state=tk.NORMAL, text="Cargar Excel e Iniciar")
+            self.lbl_status.config(text="Proceso completado.")
+            messagebox.showinfo("Completado", "El proceso de sincronización ha finalizado.")
+        self.after(0, reset_ui)
+
+def main():
+    app = InventoryApp()
+    app.mainloop()
 
 if __name__ == "__main__":
     main()
