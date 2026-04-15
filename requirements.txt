@@ -1,0 +1,5 @@
+pandas
+openpyxl
+pyautogui
+opencv-python
+pygetwindow
