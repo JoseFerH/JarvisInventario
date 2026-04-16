@@ -3,3 +3,4 @@ openpyxl
 pyautogui
 opencv-python
 pygetwindow
+pyperclip

@@ -27,7 +27,7 @@ import random
 import os
 import threading
 import tkinter as tk
-from tkinter import filedialog, scrolledtext, messagebox
+from tkinter import ttk, filedialog, scrolledtext, messagebox
 import pandas as pd
 import pyautogui
 import pygetwindow as gw
@@ -248,13 +248,20 @@ def verify_update(product_code: str, target_qty: float) -> bool:
         logging.warning(f"Verification failed. Expected {target_qty}, got {new_stock}")
         return False
 
-def run_automation(excel_path: str, completion_callback) -> None:
-    """Runs the entire RPA process. Intended to be run in a separate thread."""
+def run_automation(df: pd.DataFrame, target_date: str, completion_callback) -> None:
+    """Runs the entire RPA process for a specific date. Intended to be run in a separate thread."""
     try:
-        # 1. Load Inventory
-        df = load_inventory(excel_path)
+        # Filter DataFrame by the selected date
+        # Assuming the date is a string representation or timestamp, we convert both to string for comparison
+        df_filtered = df[df['FECHA'].dt.strftime('%Y-%m-%d') == target_date]
 
-        # 2. Login
+        if df_filtered.empty:
+            logging.warning(f"No hay registros para la fecha {target_date}.")
+            return
+
+        logging.info(f"Iniciando proceso para {len(df_filtered)} registros en la fecha {target_date}.")
+
+        # 1. Login
         # Load credentials safely from environment variables
         user = os.environ.get("ISC_USER", "admin")
         pwd = os.environ.get("ISC_PASSWORD", "password")
@@ -262,8 +269,8 @@ def run_automation(excel_path: str, completion_callback) -> None:
             logging.error("Login failed. Check credentials or ensure ISC is open.")
             # return # Commented out for demonstration if ISC is not open
 
-        # 3. Process Items
-        for index, row in df.iterrows():
+        # 2. Process Items
+        for index, row in df_filtered.iterrows():
             code = row['CODIGO']
             excel_qty = row['CANTIDAD']
 
@@ -303,24 +310,49 @@ class InventoryApp(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("Sincronización de Inventario ISC")
-        self.geometry("600x400")
+        self.geometry("600x500")
         self.configure(padx=20, pady=20)
 
+        self.df = None # Store the loaded dataframe
+
         # UI Elements
+        self.frame_top = tk.Frame(self)
+        self.frame_top.pack(fill=tk.X, pady=(0, 10))
+
         self.btn_load = tk.Button(
-            self,
-            text="Cargar Excel e Iniciar",
+            self.frame_top,
+            text="Cargar Excel",
             command=self.load_excel,
             font=("Helvetica", 12, "bold"),
-            bg="#4CAF50",
+            bg="#2196F3",
             fg="white",
             padx=10,
             pady=5
         )
-        self.btn_load.pack(pady=(0, 10))
+        self.btn_load.pack(side=tk.LEFT, padx=(0, 10))
 
-        self.lbl_status = tk.Label(self, text="Esperando archivo...", font=("Helvetica", 10))
-        self.lbl_status.pack(pady=(0, 10))
+        self.lbl_status = tk.Label(self.frame_top, text="Esperando archivo...", font=("Helvetica", 10))
+        self.lbl_status.pack(side=tk.LEFT)
+
+        self.frame_date = tk.Frame(self)
+        self.frame_date.pack(fill=tk.X, pady=(0, 10))
+
+        tk.Label(self.frame_date, text="Seleccione Fecha:", font=("Helvetica", 10)).pack(side=tk.LEFT, padx=(0, 10))
+        self.combo_date = ttk.Combobox(self.frame_date, state="readonly", width=15)
+        self.combo_date.pack(side=tk.LEFT, padx=(0, 10))
+
+        self.btn_start = tk.Button(
+            self.frame_date,
+            text="Iniciar Proceso",
+            command=self.start_process,
+            font=("Helvetica", 12, "bold"),
+            bg="#4CAF50",
+            fg="white",
+            padx=10,
+            pady=5,
+            state=tk.DISABLED
+        )
+        self.btn_start.pack(side=tk.LEFT)
 
         self.text_log = scrolledtext.ScrolledText(self, width=70, height=15, font=("Consolas", 9))
         self.text_log.pack(fill=tk.BOTH, expand=True)
@@ -340,24 +372,51 @@ class InventoryApp(tk.Tk):
         if not file_path:
             return
 
-        self.lbl_status.config(text=f"Archivo cargado: {os.path.basename(file_path)}")
-        self.btn_load.config(state=tk.DISABLED, text="Ejecutando...")
-        logging.info(f"Iniciando proceso con archivo: {file_path}")
+        try:
+            self.df = load_inventory(file_path)
+            # Extract unique dates formatted as strings
+            dates = self.df['FECHA'].dt.strftime('%Y-%m-%d').dropna().unique().tolist()
+            dates.sort()
+
+            if not dates:
+                messagebox.showerror("Error", "No se encontraron fechas válidas en el archivo.")
+                return
+
+            self.combo_date['values'] = dates
+            self.combo_date.current(0) # Select first date
+
+            self.lbl_status.config(text=f"Archivo cargado: {os.path.basename(file_path)}")
+            self.btn_start.config(state=tk.NORMAL)
+            logging.info(f"Archivo cargado correctamente. Fechas disponibles: {len(dates)}")
+        except Exception as e:
+            messagebox.showerror("Error", f"Error al cargar el archivo: {e}")
+            logging.error(f"Error al cargar el archivo: {e}")
+
+    def start_process(self):
+        selected_date = self.combo_date.get()
+        if not selected_date or self.df is None:
+            return
+
+        self.btn_load.config(state=tk.DISABLED)
+        self.btn_start.config(state=tk.DISABLED, text="Ejecutando...")
+        self.combo_date.config(state=tk.DISABLED)
+
+        logging.info(f"Iniciando ejecución para la fecha: {selected_date}")
 
         # Run automation in a separate thread to keep UI responsive
         threading.Thread(
             target=run_automation,
-            args=(file_path, self.on_automation_complete),
+            args=(self.df, selected_date, self.on_automation_complete),
             daemon=True
         ).start()
 
     def on_automation_complete(self):
-        # Must be called safely on the main thread via 'after' if updating UI directly from another thread,
-        # but since tkinter is relatively forgiving with simple state changes, we'll use 'after' to be safe.
+        # Must be called safely on the main thread via 'after' if updating UI directly from another thread
         def reset_ui():
-            self.btn_load.config(state=tk.NORMAL, text="Cargar Excel e Iniciar")
-            self.lbl_status.config(text="Proceso completado.")
-            messagebox.showinfo("Completado", "El proceso de sincronización ha finalizado.")
+            self.btn_load.config(state=tk.NORMAL)
+            self.btn_start.config(state=tk.NORMAL, text="Iniciar Proceso")
+            self.combo_date.config(state="readonly")
+            messagebox.showinfo("Completado", "El proceso de sincronización ha finalizado para la fecha seleccionada.")
         self.after(0, reset_ui)
 
 def main():
